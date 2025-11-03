@@ -786,7 +786,16 @@ class _LinearFp8(torch.autograd.Function):
         # ensure x and w are row-major
         x = x.contiguous()
         w = w.contiguous()
-        ctx.x_shape = x.shape
+        # store the original input shape as plain Python ints to avoid
+        # tracing symbolic/fake-tensor shape objects (which can become
+        # FakeTensor scalars under torchdynamo and cause incorrect reshape
+        # arguments later). Converting to ints makes reshape calls use
+        # concrete Python integers.
+        try:
+            ctx.x_shape = tuple(int(s) for s in x.shape)
+        except Exception:
+            # Fallback: store as torch.Size if conversion to int fails
+            ctx.x_shape = tuple(x.shape)
         ctx.has_bias = bias is not None
         ctx.out_dtype = x.dtype
         x = x.reshape(-1, x.shape[-1])
@@ -831,7 +840,10 @@ class _LinearFp8(torch.autograd.Function):
         bias_grad = None
         if ctx.has_bias:
             bias_grad = out_grad.sum(0)
-        return x_grad.reshape(ctx.x_shape), w_grad, bias_grad
+
+        # ctx.x_shape is a tuple of ints (or torch.Size). Use it to restore
+        # the original input shape for x_grad.
+        return x_grad.reshape(*ctx.x_shape), w_grad, bias_grad
 
 
 @torch.compile(mode="max-autotune-no-cudagraphs", disable=not SUPPORT_TORCH_COMPILE, dynamic=dynamic_kernel)
@@ -840,7 +852,21 @@ def _linear_fp8(input: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.
 
 
 def linear_fp8(input: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
-    if input.shape[-1] % 16 != 0 or np.prod(input.shape[:-1]) % 16 != 0:
+    # The fast FP8 kernel only supports certain alignments. In tracing/compile
+    # modes (torchdynamo / fake tensors) shape objects can be symbolic and
+    # attempting to compute products or mods may raise. Guard by attempting
+    # to convert the relevant dimensions to concrete Python ints; if that
+    # fails, fall back to the safe eager implementation `F.linear` so we do
+    # not trigger symbolic-shape reshape errors during tracing.
+    try:
+        last_dim = int(input.shape[-1])
+        leading_prod = int(np.prod(input.shape[:-1])) if input.dim() > 1 else 1
+    except Exception:
+        # Could not determine concrete shape (likely symbolic/fake tensor).
         return F.linear(input, weight, bias)
+
+    if last_dim % 16 != 0 or leading_prod % 16 != 0:
+        return F.linear(input, weight, bias)
+
     out = _linear_fp8(input, weight, bias)
     return out
